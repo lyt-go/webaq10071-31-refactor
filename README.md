@@ -12,10 +12,11 @@
 ```text
 .
 ├── frontend/                 Vue 3 + Vite + TypeScript 前端（唯一运行单元）
-│   ├── src/views/WorkbenchView.vue|tsx  全部模块共享工作台
-│   ├── src/domain/           每个模块独立数据计算与状态逻辑
+│   ├── src/views/WorkbenchView.vue|tsx  全部模块共享工作台（按路由懒加载）
+│   ├── src/domain/           每个模块独立数据计算与状态逻辑（按模块拆包）
 │   ├── src/api/local-service.ts   本地数据服务：列表、筛选、动作流转、导出
 │   ├── src/data/             模块元数据 / 示例数据 / localStorage 持久化
+│   ├── src/router/index.ts   轻量 History 路由：旧书签路径可直接打开
 │   └── vite.config.ts        dev server 配置（open: false，无 /api 代理）
 ├── .gitignore
 └── docker-compose.yml
@@ -29,7 +30,8 @@ npm ci
 npm run dev
 ```
 
-前端默认监听 `http://127.0.0.1:5173/`，dev server 不会自动打开浏览器，需要自己访问。
+前端默认监听 `http://127.0.0.1:5173/`，dev server 不会自动打开浏览器，需要自己访问
+（旧书签形如 `http://127.0.0.1:5173/timeline`）。
 
 生产构建：
 
@@ -37,6 +39,11 @@ npm run dev
 cd frontend
 npm run build
 ```
+
+## 按需加载
+
+首屏只取运营概览需要的代码；业务工作台与每个模块的领域逻辑各自成块，只在打开对应模块或对它
+办理动作时才请求，未办理的模块不会同批进入浏览器。示例数据同样单独成块，在首次读取数据时才取。
 
 ## 业务模块
 
@@ -69,4 +76,7 @@ npm run build
   `frontend/src/data/seed.ts`。
 - 状态流转由 `local-service.ts` 统一落盘，模块级字段校验和动作规则在
   `frontend/src/domain/<模块>.ts`，共享页面不写业务判断。
+- 办理动作以点击时所属的模块与编号为准，落盘后生成受理回执（`load-timeline:receipts`），
+  可在原模块核对。页面切走后才失败的动作会记为待重办提示（`load-timeline:unaccepted`），
+  在任意页面顶部提示「原选择尚未受理，请值班人重办」。
 - 想回到初始数据：清掉浏览器里 `load-timeline:entries` 这一项，或调用 `resetModule(模块)`。

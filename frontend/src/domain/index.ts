@@ -1,45 +1,37 @@
-import * as timeline from './timeline'
-import * as dns from './dns'
-import * as tcp from './tcp'
-import * as ssl from './ssl'
-import * as ttfb from './ttfb'
-import * as fcp from './fcp'
-import * as lcp from './lcp'
-import * as fid from './fid'
-import * as tti from './tti'
-import * as slow from './slow'
-import * as priority from './priority'
-import * as block from './block'
-import * as render from './render'
-import * as gc from './gc'
-import * as event from './event'
-import * as summary from './summary'
-import * as threshold from './threshold'
-import * as exportModule from './export'
+import type { EntryRow } from '@/data/types'
 
-const DOMAINS = {
-  timeline,
-  dns,
-  tcp,
-  ssl,
-  ttfb,
-  fcp,
-  lcp,
-  fid,
-  tti,
-  slow,
-  priority,
-  block,
-  render,
-  gc,
-  event,
-  summary,
-  threshold,
-  export: exportModule,
+/**
+ * 每个业务模块的领域逻辑单独打包：只有真正打开该模块（或对它执行动作）时，
+ * 对应的小块 JS 才会被请求，未办理的模块不会随首屏一起进浏览器。
+ */
+export interface DomainModule {
+  validate: (values: Record<string, string>) => string[]
+  actionTarget: (action: string) => string | undefined
+  calculateStats?: (rows: EntryRow[]) => object
+  classifyPerformance?: (value: number) => string
+  classifyLcpPerformance?: (value: number) => string
+  classifyFcpPerformance?: (value: number) => string
 }
 
-export function domainFor(key: string) {
-  const domain = DOMAINS[key as keyof typeof DOMAINS]
-  if (!domain) throw new Error(`没有登记名为 ${key} 的本地领域模块`)
-  return domain
+const loaders = import.meta.glob<DomainModule>(['./*.ts', '!./index.ts'])
+
+const cache = new Map<string, Promise<DomainModule>>()
+
+export function loadDomain(key: string): Promise<DomainModule> {
+  const cached = cache.get(key)
+  if (cached) return cached
+
+  const path = `./${key}.ts`
+  const loader = loaders[path]
+  if (!loader) {
+    return Promise.reject(new Error(`没有登记名为 ${key} 的本地领域模块`))
+  }
+
+  // 加载失败不缓存：资源临时取不到时，下一次办理还能重试。
+  const promise: Promise<DomainModule> = loader().catch((error) => {
+    if (cache.get(key) === promise) cache.delete(key)
+    throw error
+  })
+  cache.set(key, promise)
+  return promise
 }

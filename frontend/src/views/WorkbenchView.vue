@@ -42,6 +42,14 @@
       <p style="margin: 0; font-size: 13px;">{{ domainStatsText }}</p>
     </div>
 
+    <div v-if="lastReceipt" class="receipt-bar" data-testid="receipt-bar">
+      <span>受理回执：</span>
+      <strong data-testid="receipt-no">{{ lastReceipt.receiptNo }}</strong>
+      <span>编号 {{ lastReceipt.entryId }} · {{ lastReceipt.action }} · {{ lastReceipt.status }} · {{ shortTime(lastReceipt.handledAt) }}</span>
+      <button class="link" type="button" data-testid="receipt-check" @click="verifyReceipt">核对回执</button>
+      <span v-if="receiptCheck" data-testid="receipt-check-result">{{ receiptCheck }}</span>
+    </div>
+
     <form class="filter-bar" @submit.prevent="reload">
       <label v-for="field in filterFields" :key="field" class="filter-item">
         <span>{{ field }}</span>
@@ -108,20 +116,23 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 
 import {
   createEntry,
   downloadEntries,
+  findReceipt,
   listEntries,
+  listReceipts,
   moduleMeta,
   runAction as applyAction,
   batchRunAction,
+  recordUnaccepted,
   resetModule,
-  generateCrossModuleReport,
+  type ActionReceipt,
 } from '@/api/local-service'
 import type { EntryRow } from '@/data/types'
-import { domainFor } from '@/domain'
+import { loadDomain, type DomainModule } from '@/domain'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
@@ -133,6 +144,15 @@ const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+const domain = shallowRef<DomainModule | null>(null)
+const lastReceipt = ref<ActionReceipt | null>(null)
+const receiptCheck = ref('')
+let disposed = false
+
+function shortTime(value: string): string {
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString('zh-CN', { hour12: false })
+}
 
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
@@ -144,12 +164,10 @@ const stats = computed(() => [
 ])
 
 const domainStats = computed(() => {
+  const current = domain.value
+  if (!current) return null
   try {
-    const domain = domainFor(meta.key)
-    if (typeof domain.calculateStats === 'function') {
-      return domain.calculateStats(rows.value)
-    }
-    return null
+    return current.calculateStats?.(rows.value) ?? null
   } catch {
     return null
   }
@@ -173,19 +191,19 @@ const domainStatsText = computed(() => {
 
 const perfLabel = computed(() => {
   const ds = domainStats.value as Record<string, unknown> | null
-  if (!ds) return '—'
+  const current = domain.value as Record<string, unknown> | null
+  if (!ds || !current) return '—'
   try {
-    const domain = domainFor(meta.key) as Record<string, unknown>
-    if (typeof domain.classifyPerformance === 'function' && ds.avgLoadTime !== undefined) {
-      const level = (domain.classifyPerformance as (v: number) => string)(ds.avgLoadTime as number)
+    if (typeof current.classifyPerformance === 'function' && ds.avgLoadTime !== undefined) {
+      const level = (current.classifyPerformance as (v: number) => string)(ds.avgLoadTime as number)
       const labels: Record<string, string> = { excellent: '优秀', good: '良好', needs_improvement: '需改进', poor: '差' }
       return labels[level] ?? level
     }
-    if (typeof domain.classifyLcpPerformance === 'function' && ds.avgLcpTime !== undefined) {
-      return (domain.classifyLcpPerformance as (v: number) => string)(ds.avgLcpTime as number)
+    if (typeof current.classifyLcpPerformance === 'function' && ds.avgLcpTime !== undefined) {
+      return (current.classifyLcpPerformance as (v: number) => string)(ds.avgLcpTime as number)
     }
-    if (typeof domain.classifyFcpPerformance === 'function' && ds.avgFcpTime !== undefined) {
-      return (domain.classifyFcpPerformance as (v: number) => string)(ds.avgFcpTime as number)
+    if (typeof current.classifyFcpPerformance === 'function' && ds.avgFcpTime !== undefined) {
+      return (current.classifyFcpPerformance as (v: number) => string)(ds.avgFcpTime as number)
     }
   } catch { /* noop */ }
   return '—'
@@ -205,6 +223,14 @@ const statusSummary = computed(() =>
     count: rows.value.filter((row) => String(row.status) === status).length,
   })),
 )
+
+function verifyReceipt() {
+  if (!lastReceipt.value) return
+  const stored = findReceipt(lastReceipt.value.receiptNo)
+  receiptCheck.value = stored
+    ? `已受理：${stored.moduleName} 编号${stored.entryId}「${stored.status}」`
+    : '未查到回执，请重办'
+}
 
 function resetFilters() {
   filters.value = {}
@@ -243,13 +269,40 @@ async function submitCreate() {
 
 async function runAction(action: string, row: EntryRow) {
   errorMessage.value = ''
+  receiptCheck.value = ''
+  // 先记下点击时的归属：后续即使已切到别的页面，结果也只回到这里。
+  const targetMeta = meta
+  const entryId = Number(row.id)
+  let result
   try {
-    const result = await applyAction(meta.key, Number(row.id), action)
-    if (!result.ok) throw new Error(result.message)
-    await reload()
+    // 动作始终落在点击时所属的模块与编号上；即使随后切到别的页面，
+    // 受理结果也只会回写原模块，并留下可查回执。
+    result = await applyAction(targetMeta.key, entryId, action)
   } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : '操作失败'
+    const detail = error instanceof Error ? error.message : '操作失败'
+    const message = detail.startsWith('Failed to fetch') || detail.startsWith('error loading')
+      ? `${targetMeta.name}资源未能载入，原选择尚未受理`
+      : detail
+    // 原选择没有受理：留下待重办提示，不因页面切换而静默丢掉。
+    recordUnaccepted(targetMeta, entryId, action, message)
+    if (!disposed) errorMessage.value = message
+    return
   }
+
+  if (!result.ok) {
+    // 业务规则拒绝（校验、重复办理等）也算未受理，同样留痕。
+    recordUnaccepted(targetMeta, entryId, action, result.message)
+    if (!disposed) errorMessage.value = result.message
+    return
+  }
+
+  if (result.receipt) {
+    lastReceipt.value = result.receipt
+  } else if (!disposed) {
+    // 已落盘但回执没保存：仍按受理结果回写列表，并提示只差回执。
+    errorMessage.value = result.message
+  }
+  if (!disposed) await reload()
 }
 
 async function batchConfirm() {
@@ -265,7 +318,7 @@ async function batchConfirm() {
 
 async function resetCurrentModule() {
   if (confirm(`确定要重置${meta.name}模块为初始示例数据吗？`)) {
-    resetModule(meta.key)
+    await resetModule(meta.key)
     await reload()
   }
 }
@@ -276,13 +329,30 @@ async function reload() {
   errorMessage.value = ''
   try {
     const payload = await listEntries(meta.key, filters.value)
-    if (current !== requestNumber) return
+    if (current !== requestNumber || disposed) return
     rows.value = payload.items
     total.value = payload.total
   } catch (error) {
-    if (current === requestNumber) errorMessage.value = error instanceof Error ? error.message : '业务列表读取失败'
+    if (current === requestNumber && !disposed) {
+      errorMessage.value = error instanceof Error ? error.message : '业务列表读取失败'
+    }
   }
 }
 
-onMounted(reload)
+onMounted(async () => {
+  // 本模块所属的领域逻辑按需加载，未浏览的模块不会被一起取回。
+  try {
+    domain.value = await loadDomain(meta.key)
+  } catch {
+    domain.value = null
+  }
+  const recent = listReceipts(meta.key)
+  if (recent.length) lastReceipt.value = recent[recent.length - 1]
+  await reload()
+})
+
+// 组件卸载（切换到别的模块）后，取消不再需要的列表回写，但已提交的动作照常落盘。
+onBeforeUnmount(() => {
+  disposed = true
+})
 </script>

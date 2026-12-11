@@ -63,7 +63,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { onMounted, ref } from 'vue'
 
 import {
   loadOverview,
@@ -78,12 +78,12 @@ const cards = ref<OverviewResult['cards']>([])
 const moduleRows = ref<OverviewResult['modules']>([])
 const pageAggregations = ref<PageLoadAggregation[]>([])
 
-function refresh() {
-  const payload = loadOverview()
+async function refresh() {
+  const payload = await loadOverview()
   cards.value = payload.cards
   moduleRows.value = payload.modules
   try {
-    pageAggregations.value = aggregateByPagePath()
+    pageAggregations.value = await aggregateByPagePath()
   } catch {
     pageAggregations.value = []
   }
@@ -102,11 +102,11 @@ function healthLabel(row: { pending: number; abnormal: number }): string {
 }
 
 function downloadJson() {
-  try { downloadAllJson() } catch { /* noop */ }
+  downloadAllJson().catch(() => { /* noop */ })
 }
 
 function downloadCsv() {
-  try { downloadCrossModuleCsv() } catch { /* noop */ }
+  downloadCrossModuleCsv().catch(() => { /* noop */ })
 }
 
 onMounted(refresh)

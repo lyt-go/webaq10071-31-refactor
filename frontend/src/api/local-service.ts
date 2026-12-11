@@ -1,7 +1,7 @@
 import { MODULE_BY_KEY } from '@/data/modules'
-import { allRows, listRows, resetRows, saveRows } from '@/data/local-store'
+import { allRows, ensureStore, listRows, notifyChange, resetRows, saveRows } from '@/data/local-store'
 import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
-import { domainFor } from '@/domain'
+import { loadDomain } from '@/domain'
 
 // 会写进数据的「往回走」动作：命中就把这条记录标成异常态，看板上能一眼看出来。
 const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
@@ -24,14 +24,17 @@ export function filterRows(rows: EntryRow[], filters: Record<string, string>): E
   )
 }
 
-export function listEntries(key: string, filters: Record<string, string> = {}): PageResult {
+export async function listEntries(key: string, filters: Record<string, string> = {}): Promise<PageResult> {
+  await ensureStore()
   const matched = filterRows(listRows(key), filters)
   return { items: matched, total: matched.length, page: 1, size: matched.length }
 }
 
-export function createEntry(key: string, values: Record<string, string>): ActionResult {
+export async function createEntry(key: string, values: Record<string, string>): Promise<ActionResult> {
   const meta = moduleMeta(key)
-  const missing = domainFor(key).validate(values)
+  await ensureStore()
+  const domain = await loadDomain(key)
+  const missing = domain.validate(values)
   if (missing.length) {
     return { ok: false, message: `校验未通过：${missing.join('、')}` }
   }
@@ -48,9 +51,133 @@ export function createEntry(key: string, values: Record<string, string>): Action
   return { ok: true, message: `${meta.entity}已登记` }
 }
 
-export function runAction(key: string, id: number, action: string): ActionResult {
+export interface HandleResult {
+  ok: boolean
+  message: string
+  /** 受理回执：动作已落盘时生成，可凭编号查回。 */
+  receipt?: ActionReceipt
+}
+
+export interface ActionReceipt {
+  receiptNo: string
+  moduleKey: string
+  moduleName: string
+  entryId: number
+  action: string
+  status: string
+  handledAt: string
+}
+
+const RECEIPT_KEY = 'load-timeline:receipts'
+
+/**
+ * 回执单独存一个键，避免为了写回执把整份业务数据重新落盘。
+ * 写回执失败时返回 false，调用方据此改成「未受理」提示。
+ */
+function writeReceipt(receipt: ActionReceipt): boolean {
+  if (typeof window === 'undefined' || !window.localStorage) return true
+  try {
+    const raw = window.localStorage.getItem(RECEIPT_KEY)
+    const receipts = raw ? JSON.parse(raw) : []
+    const list = Array.isArray(receipts) ? receipts : []
+    list.push(receipt)
+    // 只留最近的一批，避免回执无限占用本地空间。
+    window.localStorage.setItem(RECEIPT_KEY, JSON.stringify(list.slice(-200)))
+    return true
+  } catch {
+    return false
+  }
+}
+
+function readReceipts(): ActionReceipt[] {
+  if (typeof window === 'undefined' || !window.localStorage) return []
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(RECEIPT_KEY) ?? '[]')
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
+export function listReceipts(moduleKey?: string): ActionReceipt[] {
+  const receipts = readReceipts()
+  return moduleKey ? receipts.filter((item) => item.moduleKey === moduleKey) : receipts
+}
+
+export function findReceipt(receiptNo: string): ActionReceipt | undefined {
+  return readReceipts().find((item) => item.receiptNo === receiptNo)
+}
+
+export interface UnacceptedAction {
+  moduleKey: string
+  moduleName: string
+  entryId: number
+  action: string
+  reason: string
+  recordedAt: string
+}
+
+const UNACCEPTED_KEY = 'load-timeline:unaccepted'
+
+/**
+ * 人在办理途中切走时，如果原选择没能受理，就在这里留一条待重办提示：
+ * 回到任意页面都能看到「原选择尚未受理，请值班人重办」，不会静默丢掉。
+ */
+export function recordUnaccepted(meta: ModuleMeta, entryId: number, action: string, reason: string): void {
+  if (typeof window === 'undefined' || !window.localStorage) return
+  try {
+    const raw = window.localStorage.getItem(UNACCEPTED_KEY)
+    const list = raw ? JSON.parse(raw) : []
+    const next: UnacceptedAction[] = [
+      ...(Array.isArray(list) ? list : []),
+      {
+        moduleKey: meta.key,
+        moduleName: meta.name,
+        entryId,
+        action,
+        reason,
+        recordedAt: new Date().toISOString(),
+      },
+    ]
+    window.localStorage.setItem(UNACCEPTED_KEY, JSON.stringify(next.slice(-50)))
+    notifyChange()
+  } catch { /* 提示本身写不进去时不再阻塞 */ }
+}
+
+export function listUnaccepted(): UnacceptedAction[] {
+  if (typeof window === 'undefined' || !window.localStorage) return []
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(UNACCEPTED_KEY) ?? '[]')
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
+export function clearUnaccepted(): void {
+  if (typeof window !== 'undefined' && window.localStorage) {
+    window.localStorage.removeItem(UNACCEPTED_KEY)
+    notifyChange()
+  }
+}
+
+function makeReceipt(meta: ModuleMeta, entryId: number, action: string, status: string): ActionReceipt {
+  return {
+    receiptNo: `${meta.key.toUpperCase()}-${Date.now().toString(36)}-${entryId}`,
+    moduleKey: meta.key,
+    moduleName: meta.name,
+    entryId,
+    action,
+    status,
+    handledAt: new Date().toISOString(),
+  }
+}
+
+export async function runAction(key: string, id: number, action: string): Promise<HandleResult> {
   const meta = moduleMeta(key)
-  const target = domainFor(key).actionTarget(action)
+  await ensureStore()
+  const domain = await loadDomain(key)
+  const target = domain.actionTarget(action)
   if (!target) {
     return { ok: false, message: `${meta.entity}没有登记「${action}」这个动作` }
   }
@@ -75,12 +202,20 @@ export function runAction(key: string, id: number, action: string): ActionResult
   }
   const next = [...rows]
   next[index] = updated
-  saveRows(key, next)
-  return { ok: true, message: `${meta.entity}已${action}，当前状态「${target}」` }
+  try {
+    saveRows(key, next)
+  } catch {
+    return { ok: false, message: `${meta.name}尚未受理：本机存储写入失败，请稍后重试` }
+  }
+  const receipt = makeReceipt(meta, id, action, target)
+  if (!writeReceipt(receipt)) {
+    return { ok: true, message: `${meta.entity}已${action}，当前状态「${target}」（回执保存失败）` }
+  }
+  return { ok: true, message: `${meta.entity}已${action}，当前状态「${target}」`, receipt }
 }
 
-export function resetModule(key: string): PageResult {
-  resetRows(key)
+export async function resetModule(key: string): Promise<PageResult> {
+  await resetRows(key)
   return listEntries(key)
 }
 
@@ -90,22 +225,22 @@ function csvCell(value: unknown): string {
   return `"${text.replace(/"/g, '""')}"`
 }
 
-export function exportEntries(
+export async function exportEntries(
   key: string,
   filters: Record<string, string> = {},
-): { filename: string; content: string } {
+): Promise<{ filename: string; content: string }> {
   const meta = moduleMeta(key)
+  await ensureStore()
   const header = ['id', ...meta.fields, 'status']
   const lines = [header.map(csvCell).join(',')]
   for (const row of filterRows(listRows(key), filters)) {
     lines.push([row.id, ...meta.fields.map((field) => row[field] ?? ''), row.status].map(csvCell).join(','))
   }
-  return { filename: `${meta.key}.csv`, content: `\uFEFF${lines.join('\n')}` }
+  return { filename: `${meta.key}.csv`, content: `﻿${lines.join('\n')}` }
 }
 
-export function downloadEntries(key: string, filters: Record<string, string> = {}): void {
-  const { filename, content } = exportEntries(key, filters)
-  const blob = new Blob([content], { type: 'text/csv;charset=utf-8' })
+function downloadBlob(filename: string, content: string, type: string): void {
+  const blob = new Blob([content], { type })
   const url = URL.createObjectURL(blob)
   const anchor = document.createElement('a')
   anchor.href = url
@@ -114,6 +249,11 @@ export function downloadEntries(key: string, filters: Record<string, string> = {
   anchor.click()
   document.body.removeChild(anchor)
   URL.revokeObjectURL(url)
+}
+
+export async function downloadEntries(key: string, filters: Record<string, string> = {}): Promise<void> {
+  const { filename, content } = await exportEntries(key, filters)
+  downloadBlob(filename, content, 'text/csv;charset=utf-8')
 }
 
 // ========== 跨模块操作 ==========
@@ -132,7 +272,8 @@ export interface CrossModuleReport {
   }[]
 }
 
-export function generateCrossModuleReport(): CrossModuleReport {
+export async function generateCrossModuleReport(): Promise<CrossModuleReport> {
+  await ensureStore()
   const data = allRows()
   const summaries = [...MODULE_BY_KEY.values()].map((meta) => {
     const entries = data[meta.key] ?? []
@@ -153,18 +294,13 @@ export function generateCrossModuleReport(): CrossModuleReport {
   }
 }
 
-export function downloadCrossModuleReport(): void {
-  const report = generateCrossModuleReport()
-  const json = JSON.stringify(report, null, 2)
-  const blob = new Blob([json], { type: 'application/json' })
-  const url = URL.createObjectURL(blob)
-  const anchor = document.createElement('a')
-  anchor.href = url
-  anchor.download = `cross-module-report-${Date.now()}.json`
-  document.body.appendChild(anchor)
-  anchor.click()
-  document.body.removeChild(anchor)
-  URL.revokeObjectURL(url)
+export async function downloadCrossModuleReport(): Promise<void> {
+  const report = await generateCrossModuleReport()
+  downloadBlob(
+    `cross-module-report-${Date.now()}.json`,
+    JSON.stringify(report, null, 2),
+    'application/json',
+  )
 }
 
 // ========== JSON 批量导出 ==========
@@ -177,7 +313,8 @@ export interface FullExportData {
   meta: { key: string; name: string; entity: string }[]
 }
 
-export function exportAllJson(): FullExportData {
+export async function exportAllJson(): Promise<FullExportData> {
+  await ensureStore()
   const data = allRows()
   return {
     exportVersion: 1,
@@ -188,18 +325,13 @@ export function exportAllJson(): FullExportData {
   }
 }
 
-export function downloadAllJson(): void {
-  const exportData = exportAllJson()
-  const json = JSON.stringify(exportData, null, 2)
-  const blob = new Blob([json], { type: 'application/json' })
-  const url = URL.createObjectURL(blob)
-  const anchor = document.createElement('a')
-  anchor.href = url
-  anchor.download = `full-export-load-timeline-${Date.now()}.json`
-  document.body.appendChild(anchor)
-  anchor.click()
-  document.body.removeChild(anchor)
-  URL.revokeObjectURL(url)
+export async function downloadAllJson(): Promise<void> {
+  const exportData = await exportAllJson()
+  downloadBlob(
+    `full-export-load-timeline-${Date.now()}.json`,
+    JSON.stringify(exportData, null, 2),
+    'application/json',
+  )
 }
 
 // ========== 数据导入与校验 ==========
@@ -245,7 +377,7 @@ function sanitizeRow(row: Record<string, unknown>): EntryRow {
   }
 }
 
-export function importFromJson(jsonStr: string): ImportResult {
+export async function importFromJson(jsonStr: string): Promise<ImportResult> {
   const result: ImportResult = {
     ok: false,
     importedModules: 0,
@@ -259,6 +391,7 @@ export function importFromJson(jsonStr: string): ImportResult {
       result.errors.push('JSON数据格式无效')
       return result
     }
+    await ensureStore()
     const modules = (parsed.modules ?? parsed) as Record<string, unknown>
     const existingData = allRows()
 
@@ -286,13 +419,17 @@ export function importFromJson(jsonStr: string): ImportResult {
 
 // ========== 批量操作 ==========
 
-export function batchRunAction(key: string, action: string): { success: number; failed: number; message: string } {
+export async function batchRunAction(
+  key: string,
+  action: string,
+): Promise<{ success: number; failed: number; message: string }> {
+  await ensureStore()
   const rows = listRows(key)
   let success = 0
   let failed = 0
 
   for (const row of rows) {
-    const result = runAction(key, Number(row.id), action)
+    const result = await runAction(key, Number(row.id), action)
     if (result.ok) {
       success++
     } else {
@@ -306,10 +443,12 @@ export function batchRunAction(key: string, action: string): { success: number; 
   }
 }
 
-export function batchConfirmAll(): { results: { key: string; name: string; confirmed: number; failed: number }[] } {
+export async function batchConfirmAll(): Promise<{
+  results: { key: string; name: string; confirmed: number; failed: number }[]
+}> {
   const results: { key: string; name: string; confirmed: number; failed: number }[] = []
   for (const meta of MODULE_BY_KEY.values()) {
-    const batch = batchRunAction(meta.key, '提交确认')
+    const batch = await batchRunAction(meta.key, '提交确认')
     results.push({
       key: meta.key,
       name: meta.name,
@@ -320,15 +459,16 @@ export function batchConfirmAll(): { results: { key: string; name: string; confi
   return { results }
 }
 
-export function batchResetAll(): void {
+export async function batchResetAll(): Promise<void> {
   for (const meta of MODULE_BY_KEY.values()) {
-    resetRows(meta.key)
+    await resetRows(meta.key)
   }
 }
 
 // ========== 增强导出 ==========
 
-export function downloadCrossModuleCsv(): void {
+export async function downloadCrossModuleCsv(): Promise<void> {
+  await ensureStore()
   const data = allRows()
   const header = ['模块', 'ID', '状态', '待处理', '异常']
   const lines = [header.map(csvCell).join(',')]
@@ -345,15 +485,11 @@ export function downloadCrossModuleCsv(): void {
       ].map(csvCell).join(','))
     }
   }
-  const blob = new Blob([`\uFEFF${lines.join('\n')}`], { type: 'text/csv;charset=utf-8' })
-  const url = URL.createObjectURL(blob)
-  const anchor = document.createElement('a')
-  anchor.href = url
-  anchor.download = `all-modules-summary-${Date.now()}.csv`
-  document.body.appendChild(anchor)
-  anchor.click()
-  document.body.removeChild(anchor)
-  URL.revokeObjectURL(url)
+  downloadBlob(
+    `all-modules-summary-${Date.now()}.csv`,
+    `﻿${lines.join('\n')}`,
+    'text/csv;charset=utf-8',
+  )
 }
 
 // ========== 跨模块统计 ==========
@@ -370,7 +506,8 @@ export interface PageLoadAggregation {
   ttiAvg: number
 }
 
-export function aggregateByPagePath(): PageLoadAggregation[] {
+export async function aggregateByPagePath(): Promise<PageLoadAggregation[]> {
+  await ensureStore()
   const data = allRows()
   const map = new Map<string, {
     timelineCount: number; dnsCount: number; tcpCount: number; sslCount: number
@@ -433,7 +570,8 @@ export function aggregateByPagePath(): PageLoadAggregation[] {
     .sort((a, b) => b.timelineCount - a.timelineCount)
 }
 
-export function loadOverview(): OverviewResult {
+export async function loadOverview(): Promise<OverviewResult> {
+  await ensureStore()
   const rows = allRows()
   const modules = [...MODULE_BY_KEY.values()].map((meta) => {
     const entries = rows[meta.key] ?? []

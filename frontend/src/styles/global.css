@@ -262,3 +262,6 @@ h2 {
 .fail-tag { background: #fed7d7; color: #9b2c2c; padding: 2px 8px; border-radius: 999px; font-size: 11px; }
 .warn-tag { background: #feebc8; color: #9a4b00; padding: 2px 8px; border-radius: 999px; font-size: 11px; }
 .head-meta { color: var(--muted); font-size: 12px; }
+.receipt-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; background: #f7fbf7; font-size: 12px; }
+.receipt-bar .link { min-height: auto; }
+.page-loading { color: var(--muted); font-size: 13px; padding: 24px 0; }
